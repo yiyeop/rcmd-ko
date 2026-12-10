@@ -1,0 +1,200 @@
+#!/usr/bin/env bash
+# rcmd-ko: 우측 Command → 한/영 전환 (F18 경유) on/off
+#
+#  1) hidutil 로 Right Command 를 F18 로 리매핑 (재부팅 대비 LaunchAgent 동반)
+#  2) macOS 단축키 "입력 메뉴에서 다음 소스 선택"(symbolic hotkey 61)을 F18 로 등록
+set -euo pipefail
+
+VERSION="0.1.0"
+LABEL="com.local.rcmd-ko"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+STATE_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/rcmd-ko"
+
+# 테스트용으로 덮어쓸 수 있게 env 로 열어둔다
+HOTKEY_DOMAIN="${RCMD_KO_HOTKEY_DOMAIN:-com.apple.symbolichotkeys}"
+HOTKEY_ID="${RCMD_KO_HOTKEY_ID:-61}"   # 60: 이전 입력 소스, 61: 다음 입력 소스
+HOTKEY_BACKUP="$STATE_DIR/hotkey-$HOTKEY_ID.backup.plist"
+
+SRC=0x7000000E7      # Right Command (HID usage page 7, 0xE7)
+DST=0x70000006D      # F18           (HID usage page 7, 0x6D)
+SRC_DEC=30064771303  # hidutil --get 은 10진수로 출력하므로 status 판별용
+
+# symbolichotkeys 의 F18 표현: (문자 없음, 가상키코드 kVK_F18=79, NSFunctionKeyMask)
+F18_PARAMS=(65535 79 8388608)
+
+MAPPING="{\"UserKeyMapping\":[{\"HIDKeyboardModifierMappingSrc\":$SRC,\"HIDKeyboardModifierMappingDst\":$DST}]}"
+PB=/usr/libexec/PlistBuddy
+ACTIVATE=/System/Library/PrivateFrameworks/SystemAdministration.framework/Resources/activateSettings
+
+# ───────── 키 리매핑 (hidutil) ─────────
+
+remap_on()  { hidutil property --set "$MAPPING" >/dev/null; }
+remap_off() { hidutil property --set '{"UserKeyMapping":[]}' >/dev/null; }
+remap_is_on() { hidutil property --get UserKeyMapping | grep -q "$SRC_DEC"; }
+
+agent_install() {
+  mkdir -p "$(dirname "$PLIST")"
+  cat >"$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/hidutil</string>
+    <string>property</string>
+    <string>--set</string>
+    <string>$MAPPING</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+</dict>
+</plist>
+EOF
+  launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+  launchctl bootstrap "gui/$(id -u)" "$PLIST"
+}
+
+agent_remove() {
+  launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+  rm -f "$PLIST"
+}
+
+# ───────── 입력 소스 전환 단축키 (symbolichotkeys) ─────────
+
+# 도메인을 임시 plist 로 꺼내서 PlistBuddy 로 편집한 뒤 다시 넣는다.
+# (defaults write -dict-add 는 중첩 dict 를 다루기 번거롭고 백업/복원이 어렵다)
+hotkey_export() { local f; f=$(mktemp); defaults export "$HOTKEY_DOMAIN" "$f"; echo "$f"; }
+
+hotkey_ensure_root() {
+  "$PB" -c "Print :AppleSymbolicHotKeys" "$1" >/dev/null 2>&1 \
+    || "$PB" -c "Add :AppleSymbolicHotKeys dict" "$1"
+}
+
+hotkey_is_f18() {
+  local f; f=$(hotkey_export)
+  local enabled p0 p1 p2
+  enabled=$("$PB" -c "Print :AppleSymbolicHotKeys:$HOTKEY_ID:enabled" "$f" 2>/dev/null || echo false)
+  p0=$("$PB" -c "Print :AppleSymbolicHotKeys:$HOTKEY_ID:value:parameters:0" "$f" 2>/dev/null || true)
+  p1=$("$PB" -c "Print :AppleSymbolicHotKeys:$HOTKEY_ID:value:parameters:1" "$f" 2>/dev/null || true)
+  p2=$("$PB" -c "Print :AppleSymbolicHotKeys:$HOTKEY_ID:value:parameters:2" "$f" 2>/dev/null || true)
+  rm -f "$f"
+  [[ "$enabled" == true && "$p0 $p1 $p2" == "${F18_PARAMS[*]}" ]]
+}
+
+hotkey_apply_now() {
+  # 로그아웃 없이 단축키 변경을 반영 (비공개 도구라 실패해도 치명적이지 않음)
+  if [[ "$HOTKEY_DOMAIN" == com.apple.symbolichotkeys && -x "$ACTIVATE" ]]; then
+    "$ACTIVATE" -u >/dev/null 2>&1 || echo "  ! 즉시 반영 실패: 로그아웃 후 다시 로그인하세요" >&2
+  fi
+}
+
+hotkey_set() {
+  if hotkey_is_f18; then echo "단축키 $HOTKEY_ID: 이미 F18"; return; fi
+  local f; f=$(hotkey_export)
+  hotkey_ensure_root "$f"
+
+  # 최초 1회만 원래 값을 백업 (여러 번 실행해도 원본이 보존되게)
+  mkdir -p "$STATE_DIR"
+  if [[ ! -e "$HOTKEY_BACKUP" && ! -e "$HOTKEY_BACKUP.absent" ]]; then
+    if "$PB" -x -c "Print :AppleSymbolicHotKeys:$HOTKEY_ID" "$f" >"$HOTKEY_BACKUP" 2>/dev/null; then :
+    else rm -f "$HOTKEY_BACKUP"; touch "$HOTKEY_BACKUP.absent"; fi
+  fi
+
+  "$PB" -c "Delete :AppleSymbolicHotKeys:$HOTKEY_ID" "$f" 2>/dev/null || true
+  "$PB" \
+    -c "Add :AppleSymbolicHotKeys:$HOTKEY_ID dict" \
+    -c "Add :AppleSymbolicHotKeys:$HOTKEY_ID:enabled bool true" \
+    -c "Add :AppleSymbolicHotKeys:$HOTKEY_ID:value dict" \
+    -c "Add :AppleSymbolicHotKeys:$HOTKEY_ID:value:type string standard" \
+    -c "Add :AppleSymbolicHotKeys:$HOTKEY_ID:value:parameters array" \
+    -c "Add :AppleSymbolicHotKeys:$HOTKEY_ID:value:parameters: integer ${F18_PARAMS[0]}" \
+    -c "Add :AppleSymbolicHotKeys:$HOTKEY_ID:value:parameters: integer ${F18_PARAMS[1]}" \
+    -c "Add :AppleSymbolicHotKeys:$HOTKEY_ID:value:parameters: integer ${F18_PARAMS[2]}" \
+    "$f"
+  defaults import "$HOTKEY_DOMAIN" "$f"
+  rm -f "$f"
+  hotkey_apply_now
+  echo "단축키 $HOTKEY_ID: F18 로 등록"
+}
+
+hotkey_restore() {
+  if [[ ! -e "$HOTKEY_BACKUP" && ! -e "$HOTKEY_BACKUP.absent" ]]; then
+    echo "단축키 $HOTKEY_ID: 백업 없음 (rcmd-ko 가 바꾼 적 없음)"; return
+  fi
+  local f; f=$(hotkey_export)
+  hotkey_ensure_root "$f"
+  "$PB" -c "Delete :AppleSymbolicHotKeys:$HOTKEY_ID" "$f" 2>/dev/null || true
+  if [[ -e "$HOTKEY_BACKUP" ]]; then
+    "$PB" -c "Add :AppleSymbolicHotKeys:$HOTKEY_ID dict" \
+          -c "Merge $HOTKEY_BACKUP :AppleSymbolicHotKeys:$HOTKEY_ID" "$f"
+  fi
+  defaults import "$HOTKEY_DOMAIN" "$f"
+  rm -f "$f" "$HOTKEY_BACKUP" "$HOTKEY_BACKUP.absent"
+  hotkey_apply_now
+  echo "단축키 $HOTKEY_ID: 원래 값으로 복원"
+}
+
+# ───────── 진단 ─────────
+
+warn_karabiner() {
+  if pgrep -q -f Karabiner-Core-Service; then
+    echo "  ! Karabiner-Elements 가 실행 중입니다. 키보드를 Karabiner 가 잡고 있으면" >&2
+    echo "    hidutil 매핑이 무시되거나 이중으로 걸릴 수 있으니 Karabiner 를 종료하세요." >&2
+  fi
+}
+
+# ───────── 명령 ─────────
+
+cmd_on() {
+  remap_on; agent_install
+  echo "ON  (우측 ⌘ → F18, 부팅 시 자동 적용)"
+  hotkey_is_f18 || echo "  ! 단축키가 F18 이 아닙니다: rcmd-ko shortcut set" >&2
+  warn_karabiner
+}
+
+cmd_off() { remap_off; agent_remove; echo "OFF (우측 ⌘ 원래대로)"; }
+
+cmd_toggle() { if remap_is_on; then cmd_off; else cmd_on; fi; }
+
+cmd_status() {
+  if remap_is_on; then echo "remap    : ON  (우측 ⌘ → F18)"; else echo "remap    : OFF"; fi
+  if [[ -f "$PLIST" ]]; then echo "persist  : 부팅 시 자동 적용"; else echo "persist  : 없음"; fi
+  if hotkey_is_f18; then echo "shortcut : F18 → 입력 소스 전환 ($HOTKEY_ID)"; else echo "shortcut : 미설정 (rcmd-ko shortcut set)"; fi
+  if pgrep -q -f Karabiner-Core-Service; then echo "karabiner: 실행 중"; else echo "karabiner: 꺼짐"; fi
+}
+
+cmd_setup() { hotkey_set; cmd_on; }
+
+usage() {
+  cat <<EOF
+rcmd-ko $VERSION — 우측 Command 를 한/영 전환 키로
+
+usage: rcmd-ko <command>
+
+  setup              단축키 등록 + on (처음 한 번)
+  on                 리매핑 켜기 (재부팅 후에도 유지)
+  off                리매핑 끄기 (재부팅 후에도 꺼짐)
+  toggle             on/off 전환
+  status             현재 상태 (기본값)
+  shortcut set       "다음 입력 소스" 단축키를 F18 로 등록 (원래 값 백업)
+  shortcut restore   단축키를 백업해 둔 원래 값으로 되돌림
+EOF
+}
+
+case "${1:-status}" in
+  setup)  cmd_setup ;;
+  on)     cmd_on ;;
+  off)    cmd_off ;;
+  toggle) cmd_toggle ;;
+  status) cmd_status ;;
+  shortcut)
+    case "${2:-}" in
+      set)     hotkey_set ;;
+      restore) hotkey_restore ;;
+      *) usage >&2; exit 1 ;;
+    esac ;;
+  -h|--help|help) usage ;;
+  -v|--version) echo "$VERSION" ;;
+  *) usage >&2; exit 1 ;;
+esac
